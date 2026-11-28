@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Ultra-Reliable Native Coin Sweeper v9 — Single Wallet Safe Edition
+Ultra-Reliable Native Coin Sweeper v10 — Single Wallet Safe Edition
 
 Sweeps the native coin of one EVM wallet to one fixed destination.
 
@@ -23,14 +23,20 @@ Safety properties:
 - graceful shutdown without losing recoverable transaction state.
 
 Python: 3.10+
-Dependencies: web3, eth-account, python-dotenv
+Dependencies: web3, eth-account, python-dotenv, requests
+State schema remains v9 for compatibility. The persistent .guard lock file
+must not be deleted while any sweeper may be running.
+Native gas budgeting assumes the chain charges gas * fee only; chains with
+additional L1/data fees require a suitable RESERVE_WEI or separate handling.
 """
 
 from __future__ import annotations
 
 import atexit
+import errno
 import json
 import logging
+import math
 import os
 import random
 import signal
@@ -39,10 +45,12 @@ import time
 import uuid
 from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation, ROUND_CEILING
+from enum import Enum, auto
 from pathlib import Path
 from typing import Any, Callable, Iterable, Optional, TypeVar
 from urllib.parse import urlsplit, urlunsplit
 
+import requests
 from dotenv import load_dotenv
 from eth_account import Account
 from web3 import HTTPProvider, Web3
@@ -51,7 +59,10 @@ from web3.exceptions import TransactionNotFound
 try:
     from web3.middleware import ExtraDataToPOAMiddleware
 except ImportError:  # web3 compatibility
-    ExtraDataToPOAMiddleware = None
+    try:
+        from web3.middleware import geth_poa_middleware as ExtraDataToPOAMiddleware
+    except ImportError:
+        ExtraDataToPOAMiddleware = None
 
 
 # =============================================================================
@@ -106,6 +117,16 @@ class NoSweepableBalance(SweeperError):
 
 class UnknownPendingTransaction(SweeperError):
     pass
+
+
+class RPCUnavailable(SweeperError):
+    """No endpoint supplied enough information for a safe decision."""
+
+
+class Reconciliation(Enum):
+    PENDING = auto()
+    MINED = auto()
+    CONFIRMED = auto()
 
 
 def parse_bool(value: Optional[str], default: bool = False) -> bool:
@@ -203,11 +224,13 @@ def decode_raw_transaction(raw_hex: str) -> bytes:
 
 
 def normalize_tx_hash(value: Any) -> str:
-    text = str(value).strip()
+    text = Web3.to_hex(value) if isinstance(value, (bytes, bytearray)) else str(value).strip()
     if not text.startswith("0x") or len(text) != 66:
         raise StateError(f"Invalid transaction hash in state: {text!r}")
     try:
-        bytes.fromhex(text[2:])
+        decoded = bytes.fromhex(text[2:])
+        if len(decoded) != 32:
+            raise ValueError("Invalid hash length")
     except ValueError as exc:
         raise StateError(f"Invalid transaction hash in state: {text!r}") from exc
     return text.lower()
@@ -219,6 +242,9 @@ def exception_text(exc: BaseException) -> str:
 
 def is_already_known_error(exc: BaseException) -> bool:
     text = exception_text(exc)
+    # "unknown transaction" contains "known transaction" as a substring.
+    if "unknown transaction" in text or "not known" in text or "not already known" in text:
+        return False
     return any(
         marker in text
         for marker in (
@@ -257,9 +283,32 @@ def interruptible_sleep(seconds: float, *, quantum: float = 0.5) -> None:
 def process_is_alive(pid: int) -> Optional[bool]:
     """Best-effort local PID probe. None means the platform cannot decide safely."""
     if pid <= 0:
-        return False
+        return None
     if pid == os.getpid():
         return True
+    if os.name == "nt":
+        # os.kill(pid, 0) is NOT a harmless existence probe on Windows.
+        import ctypes
+        from ctypes import wintypes
+
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+        kernel.OpenProcess.restype = wintypes.HANDLE
+        kernel.WaitForSingleObject.argtypes = (wintypes.HANDLE, wintypes.DWORD)
+        kernel.WaitForSingleObject.restype = wintypes.DWORD
+        kernel.CloseHandle.argtypes = (wintypes.HANDLE,)
+        kernel.CloseHandle.restype = wintypes.BOOL
+        if pid > 0xFFFFFFFF:
+            return None
+        handle = kernel.OpenProcess(0x00100000, False, pid)  # SYNCHRONIZE
+        if not handle:
+            error = ctypes.get_last_error()
+            return False if error == 87 else True if error == 5 else None
+        try:
+            result = kernel.WaitForSingleObject(handle, 0)
+            return True if result == 258 else False if result == 0 else None
+        finally:
+            kernel.CloseHandle(handle)
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
@@ -277,8 +326,8 @@ def process_is_alive(pid: int) -> Optional[bool]:
 
 @dataclass(frozen=True)
 class Config:
-    rpc_urls: tuple[str, ...]
-    private_key: str
+    rpc_urls: tuple[str, ...] = field(repr=False)
+    private_key: str = field(repr=False)
     from_address: str
     to_address: str
     expected_chain_id: Optional[int]
@@ -312,7 +361,7 @@ class Config:
     allow_unknown_pending: bool
     allow_contract_destination: bool
 
-    rpc_proxy_url: Optional[str]
+    rpc_proxy_url: Optional[str] = field(repr=False)
     require_rpc_proxy: bool
 
     @classmethod
@@ -327,8 +376,14 @@ class Config:
         if not rpc_urls:
             raise ConfigError("RPC_URLS is required")
         for url in rpc_urls:
-            if urlsplit(url).scheme not in {"http", "https"}:
-                raise ConfigError(f"Unsupported RPC URL scheme: {redact_url(url)}")
+            try:
+                parts = urlsplit(url)
+                valid = parts.scheme in {"http", "https"} and bool(parts.hostname)
+                _ = parts.port
+            except ValueError:
+                valid = False
+            if not valid:
+                raise ConfigError(f"Invalid RPC URL: {redact_url(url)}")
 
         private_key = os.getenv("PRIVATE_KEY", "").strip()
         from_address = os.getenv("FROM_ADDRESS", "").strip()
@@ -353,15 +408,24 @@ class Config:
 
         state_file = Path(os.getenv("STATE_FILE", "native_sweeper_state.json")).expanduser()
         lock_file = Path(os.getenv("LOCK_FILE", f"{state_file}.lock")).expanduser()
-        if state_file.resolve() == lock_file.resolve():
-            raise ConfigError("STATE_FILE and LOCK_FILE must be different")
+        state_file = state_file.resolve()
+        lock_file = lock_file.resolve()
+        if state_file in (lock_file, lock_file.with_name(lock_file.name + ".guard").resolve()):
+            raise ConfigError("STATE_FILE, LOCK_FILE and its .guard file must be different")
 
         proxy_url = os.getenv("RPC_PROXY_URL", "").strip() or None
         require_proxy = parse_bool(os.getenv("REQUIRE_RPC_PROXY"), False)
         if require_proxy and not proxy_url:
             raise ConfigError("REQUIRE_RPC_PROXY=true but RPC_PROXY_URL is empty")
-        if proxy_url and urlsplit(proxy_url).scheme not in {"http", "https", "socks5", "socks5h"}:
-            raise ConfigError("RPC_PROXY_URL must use http, https, socks5 or socks5h")
+        if proxy_url:
+            try:
+                parts = urlsplit(proxy_url)
+                valid = parts.scheme in {"http", "https", "socks5", "socks5h"} and bool(parts.hostname)
+                _ = parts.port
+            except ValueError:
+                valid = False
+            if not valid:
+                raise ConfigError("RPC_PROXY_URL must be a valid http, https, socks5 or socks5h URL")
 
         max_replacements = parse_int_env("MAX_REPLACEMENTS", 3, minimum=0, maximum=100)
         replacement_headroom_bumps = parse_int_env(
@@ -416,10 +480,17 @@ class Config:
 # =============================================================================
 
 class ProcessLock:
-    """Cross-platform lock file with conservative stale-lock recovery."""
+    """Serialize lock-file creation and stale recovery with a kernel lock.
+
+    The guard inode is never unlinked: doing so would allow two processes to
+    lock different inodes. The existing JSON marker remains compatible with
+    older versions, which should not be run concurrently with this version.
+    """
 
     def __init__(self, path: Path):
-        self.path = path
+        self.path = path.resolve()
+        self.guard_path = self.path.with_name(self.path.name + ".guard")
+        self.guard_fd: Optional[int] = None
         self.acquired = False
         self.token = uuid.uuid4().hex
 
@@ -435,7 +506,7 @@ class ProcessLock:
         try:
             value = json.loads(self.path.read_text(encoding="utf-8"))
             return value if isinstance(value, dict) else None
-        except (OSError, json.JSONDecodeError):
+        except (OSError, ValueError):
             return None
 
     def _remove_stale_local_lock(self) -> bool:
@@ -472,8 +543,44 @@ class ProcessLock:
         except OSError:
             return False
 
+    def _acquire_guard(self) -> None:
+        fd = os.open(self.guard_path, os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            if os.name == "nt":
+                import msvcrt
+
+                # Windows byte-range locks may extend beyond EOF.
+                os.lseek(fd, 0, os.SEEK_SET)
+                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BaseException:
+            os.close(fd)
+            raise
+        self.guard_fd = fd
+
+    def _release_guard(self) -> None:
+        if self.guard_fd is not None:
+            fd, self.guard_fd = self.guard_fd, None
+            os.close(fd)  # releases the OS lock, including on process exit
+
     def acquire(self) -> None:
+        if self.acquired or self.guard_fd is not None:
+            raise StateError("Process lock is already acquired")
         ensure_parent_directory(self.path)
+        try:
+            self._acquire_guard()
+        except OSError as exc:
+            raise StateError(f"Cannot acquire exclusive guard {self.guard_path}: {exc}") from exc
+        try:
+            self._acquire_marker()
+        except BaseException:
+            self._release_guard()
+            raise
+
+    def _acquire_marker(self) -> None:
         flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY
 
         for attempt in range(2):
@@ -503,9 +610,13 @@ class ProcessLock:
             finally:
                 raise
 
-        StateStore._fsync_directory(self.path.parent)
         self.acquired = True
-        atexit.register(self.release)
+        try:
+            StateStore._fsync_directory(self.path.parent)
+            atexit.register(self.release)
+        except BaseException:
+            self.release()
+            raise
 
     def release(self) -> None:
         if not self.acquired:
@@ -521,6 +632,8 @@ class ProcessLock:
             log.error("Unable to remove lock file %s: %s", self.path, exc)
         finally:
             self.acquired = False
+            self._release_guard()
+            atexit.unregister(self.release)
 
     def __enter__(self) -> "ProcessLock":
         self.acquire()
@@ -535,12 +648,12 @@ class StateStore:
         self.path = path
 
     def load(self) -> Optional[dict[str, Any]]:
-        if not self.path.exists():
-            return None
         try:
             with self.path.open("r", encoding="utf-8") as handle:
                 value = json.load(handle)
-        except (OSError, json.JSONDecodeError) as exc:
+        except FileNotFoundError:
+            return None
+        except (OSError, ValueError) as exc:
             raise StateError(f"Cannot read valid state file {self.path}: {exc}") from exc
         if not isinstance(value, dict):
             raise StateError("State file root must be a JSON object")
@@ -554,7 +667,7 @@ class StateStore:
         try:
             fd = os.open(temporary, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
             with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                json.dump(state, handle, indent=2, sort_keys=True)
+                json.dump(state, handle, indent=2, sort_keys=True, allow_nan=False)
                 handle.write("\n")
                 handle.flush()
                 os.fsync(handle.fileno())
@@ -580,7 +693,10 @@ class StateStore:
 
     @staticmethod
     def _fsync_directory(directory: Path) -> None:
-        # Directory fsync is unsupported on some platforms (notably Windows).
+        # Directory fsync is unsupported on Windows; do not hide real I/O
+        # failures on systems where it is supported.
+        if os.name == "nt":
+            return
         try:
             flags = getattr(os, "O_DIRECTORY", 0) | os.O_RDONLY
             fd = os.open(directory, flags)
@@ -588,8 +704,9 @@ class StateStore:
                 os.fsync(fd)
             finally:
                 os.close(fd)
-        except OSError:
-            pass
+        except OSError as exc:
+            if exc.errno not in {errno.EINVAL, errno.ENOTSUP, errno.EBADF}:
+                raise
 
 
 # =============================================================================
@@ -621,14 +738,24 @@ class RPCManager:
         self.nodes = [RPCNode(url=url, w3=self._make_web3(url)) for url in cfg.rpc_urls]
 
     def _make_web3(self, url: str) -> Web3:
-        request_kwargs: dict[str, Any] = {"timeout": self.cfg.rpc_timeout_sec}
+        request_kwargs: dict[str, Any] = {
+            "timeout": self.cfg.rpc_timeout_sec,
+            "allow_redirects": False,
+        }
         if self.cfg.rpc_proxy_url:
             request_kwargs["proxies"] = {
                 "http": self.cfg.rpc_proxy_url,
                 "https": self.cfg.rpc_proxy_url,
             }
 
-        provider = HTTPProvider(url, request_kwargs=request_kwargs)
+        # Disable environment proxy/no_proxy overrides when a proxy is explicitly
+        # configured; never silently retry without it.
+        if self.cfg.rpc_proxy_url:
+            session = requests.Session()
+            session.trust_env = False
+            provider = HTTPProvider(url, request_kwargs=request_kwargs, session=session)
+        else:
+            provider = HTTPProvider(url, request_kwargs=request_kwargs)
         w3 = Web3(provider)
         if ExtraDataToPOAMiddleware is not None:
             try:
@@ -638,7 +765,7 @@ class RPCManager:
         return w3
 
     def ranked_nodes(self, *, include_cooling: bool = False) -> list[RPCNode]:
-        now = time.time()
+        now = time.monotonic()
         nodes = [node for node in self.nodes if not node.disabled]
         if not include_cooling:
             ready = [node for node in nodes if node.cooldown_until <= now]
@@ -663,13 +790,13 @@ class RPCManager:
     def _failure(self, node: RPCNode, exc: BaseException) -> None:
         node.failures += 1
         node.health = max(0, node.health - min(40, 8 * node.failures))
-        node.cooldown_until = time.time() + min(120, 2 ** min(node.failures, 7))
+        node.cooldown_until = time.monotonic() + min(120, 2 ** min(node.failures, 7))
         node.last_error = self._safe_error_text(exc)
         log.debug(
             "RPC failure: url=%s health=%s cooldown=%.1fs error=%s",
             redact_url(node.url),
             node.health,
-            max(0.0, node.cooldown_until - time.time()),
+            max(0.0, node.cooldown_until - time.monotonic()),
             node.last_error,
         )
 
@@ -686,7 +813,7 @@ class RPCManager:
                 last_error = exc
                 self._failure(node, exc)
         error = self._safe_error_text(last_error) if last_error is not None else "no RPC nodes"
-        raise SweeperError(f"All RPC endpoints failed during {label}: {error}")
+        raise RPCUnavailable(f"All RPC endpoints failed during {label}: {error}")
 
     def collect(self, label: str, fn: Callable[[Web3], T]) -> list[tuple[RPCNode, T]]:
         results: list[tuple[RPCNode, T]] = []
@@ -703,7 +830,7 @@ class RPCManager:
             errors = "; ".join(
                 f"{redact_url(node.url)}: {node.last_error}" for node in self.nodes
             )
-            raise SweeperError(f"Every RPC failed during {label}: {errors}")
+            raise RPCUnavailable(f"Every RPC failed during {label}: {errors}")
         return results
 
     def validate_chain(self, expected_chain_id: Optional[int]) -> int:
@@ -815,7 +942,7 @@ class RPCManager:
                     )
 
         if not result.accepted and not result.nonce_too_low and not result.replacement_underpriced:
-            raise SweeperError(f"Broadcast failed for {tx_hash}: {result.errors}")
+            raise RPCUnavailable(f"Broadcast failed for {tx_hash}: {result.errors}")
         return result
 
     def find_any_receipt(self, tx_hashes: Iterable[str]) -> Optional[tuple[str, Any, int]]:
@@ -826,26 +953,35 @@ class RPCManager:
         confirmed receipt for an older replacement on a different node.
         """
         hashes = list(dict.fromkeys(tx_hashes))
+        if not hashes:
+            raise StateError("Cannot look up receipts without transaction hashes")
+        complete_checks = 0
         best: Optional[tuple[str, Any, int]] = None
         for node in self.ranked_nodes(include_cooling=True):
             for tx_hash in reversed(hashes):
+                if SHUTDOWN:
+                    raise SweeperError("Shutdown requested")
                 try:
                     receipt = node.w3.eth.get_transaction_receipt(tx_hash)
+                    if normalize_tx_hash(receipt.get("transactionHash")) != normalize_tx_hash(tx_hash):
+                        node.disabled = True
+                        raise StateError("RPC returned receipt for a different transaction")
                     number = receipt.get("blockNumber")
                     receipt_hash = receipt.get("blockHash")
                     if number is None or receipt_hash is None:
-                        log.warning("Ignoring incomplete receipt for %s", tx_hash)
-                        continue
+                        raise RPCUnavailable(f"Incomplete receipt for {tx_hash}")
                     block = node.w3.eth.get_block(int(number))
-                    if bytes(block["hash"]) != bytes(receipt_hash):
+                    if normalize_tx_hash(block["hash"]) != normalize_tx_hash(receipt_hash):
                         log.warning(
                             "Ignoring noncanonical receipt for %s from %s",
                             tx_hash,
                             redact_url(node.url),
                         )
-                        continue
+                        raise RPCUnavailable("Receipt block is not canonical on this endpoint")
                     latest = int(node.w3.eth.block_number)
-                    confirmations = max(0, latest - int(number) + 1)
+                    if latest < int(number):
+                        raise RPCUnavailable("RPC head precedes the receipt block")
+                    confirmations = latest - int(number) + 1
                     self._success(node)
                     if best is None or confirmations > best[2]:
                         best = tx_hash, receipt, confirmations
@@ -859,6 +995,10 @@ class RPCManager:
                 except Exception as exc:
                     self._failure(node, exc)
                     break
+            else:
+                complete_checks += 1
+        if best is None and not complete_checks:
+            raise RPCUnavailable("No RPC completed a receipt lookup for all known hashes")
         return best
 
 
@@ -940,12 +1080,18 @@ class Sweeper:
         if has_code:
             log.warning("Destination is a contract (RPC bytecode lengths=%s)", lengths)
 
-    def _current_balance(self) -> int:
+    def _current_balance(self, *, include_pending: bool = False) -> int:
         values = self.rpc.collect(
             "wallet balance",
             lambda w3: int(w3.eth.get_balance(self.from_addr, "latest")),
         )
         balances = [value for _, value in values]
+        if include_pending:
+            pending_values = self.rpc.collect(
+                "pending wallet balance",
+                lambda w3: int(w3.eth.get_balance(self.from_addr, "pending")),
+            )
+            balances.extend(value for _, value in pending_values)
         # Using the minimum avoids signing a tx unaffordable on the most advanced RPC.
         balance = min(balances)
         if len(set(balances)) > 1:
@@ -974,7 +1120,7 @@ class Sweeper:
         ]
         bump_factor = Decimal("1") + self.cfg.fee_bump_pct / Decimal("100")
 
-        if base_fees:
+        if base_fees and not (bump and previous_fee and "gasPrice" in previous_fee):
             if len(base_fees) != len(block_results):
                 log.warning(
                     "RPCs disagree on EIP-1559 support; using EIP-1559 because at least one "
@@ -993,8 +1139,10 @@ class Sweeper:
                     raise StateError("Cannot build EIP-1559 replacement from incompatible saved fee data")
                 old_priority = int(previous_fee["maxPriorityFeePerGas"])
                 old_max_fee = int(previous_fee["maxFeePerGas"])
-                priority = max(priority, self._ceil_decimal(Decimal(old_priority) * bump_factor))
-                max_fee = max(max_fee, self._ceil_decimal(Decimal(old_max_fee) * bump_factor))
+                priority = max(priority, old_priority + 1, self._ceil_decimal(Decimal(old_priority) * bump_factor))
+                max_fee = max(max_fee, old_max_fee + 1, self._ceil_decimal(Decimal(old_max_fee) * bump_factor))
+                # The bumped tip must be affordable at the quoted base fee.
+                max_fee = max(max_fee, base_fee + priority)
 
             max_priority_cap = gwei_to_wei(self.cfg.max_priority_fee_gwei)
             max_fee_cap = gwei_to_wei(self.cfg.max_fee_gwei)
@@ -1014,6 +1162,8 @@ class Sweeper:
                 "maxFeePerGas": max_fee,
             }
 
+        if bump and previous_fee and "maxFeePerGas" in previous_fee:
+            raise RPCUnavailable("No RPC supplied EIP-1559 base fee for the saved transaction")
         gas_price_results = self.rpc.collect(
             "legacy gas price", lambda w3: int(w3.eth.gas_price)
         )
@@ -1026,6 +1176,7 @@ class Sweeper:
                 raise StateError("Cannot build legacy replacement from incompatible saved fee data")
             gas_price = max(
                 gas_price,
+                int(previous_fee["gasPrice"]) + 1,
                 self._ceil_decimal(Decimal(int(previous_fee["gasPrice"])) * bump_factor),
             )
         cap = gwei_to_wei(self.cfg.max_fee_gwei)
@@ -1065,7 +1216,9 @@ class Sweeper:
                 break
         return budget
 
-    def _determine_gas_limit(self, fee: dict[str, int], balance: int) -> int:
+    def _determine_gas_limit(
+        self, fee: dict[str, int], balance: int, *, include_pending: bool = False
+    ) -> int:
         if not self.cfg.auto_estimate_gas:
             return self.cfg.gas_limit
 
@@ -1082,7 +1235,7 @@ class Sweeper:
         }
         estimate_results = self.rpc.collect(
             "gas estimate",
-            lambda w3: int(w3.eth.estimate_gas(estimate_tx, "latest")),
+            lambda w3: int(w3.eth.estimate_gas(estimate_tx, "pending" if include_pending else "latest")),
         )
         estimates = [value for _, value in estimate_results]
         estimate = max(estimates)
@@ -1103,9 +1256,9 @@ class Sweeper:
             )
         return gas_limit
 
-    def _build_new_tx(self, nonce: int) -> dict[str, Any]:
+    def _build_new_tx(self, nonce: int, *, include_pending: bool = False) -> dict[str, Any]:
         fee = self._fee_data()
-        balance = self._current_balance()
+        balance = self._current_balance(include_pending=include_pending)
         # Do not ask an RPC to estimate an unaffordable transfer: many nodes
         # reject it with a misleading insufficient-funds error instead of
         # allowing the normal no-balance exit path.
@@ -1118,7 +1271,7 @@ class Sweeper:
                 f"reserve={wei_to_coin(self.cfg.reserve_wei)}, "
                 f"minimum={wei_to_coin(self.cfg.min_sweep_wei)}"
             )
-        gas_limit = self._determine_gas_limit(fee, balance)
+        gas_limit = self._determine_gas_limit(fee, balance, include_pending=include_pending)
         quoted_fee_cost = gas_limit * self._fee_ceiling(fee)
         replacement_budget = gas_limit * self._replacement_budget_per_gas(fee)
         value = balance - replacement_budget - self.cfg.reserve_wei
@@ -1130,7 +1283,7 @@ class Sweeper:
                 f"reserve={wei_to_coin(self.cfg.reserve_wei)}, "
                 f"minimum={wei_to_coin(self.cfg.min_sweep_wei)}"
             )
-        return {
+        tx = {
             "chainId": self.chain_id,
             "nonce": nonce,
             "to": self.to_addr,
@@ -1138,6 +1291,18 @@ class Sweeper:
             "gas": gas_limit,
             **fee,
         }
+        if self.cfg.auto_estimate_gas and (self.cfg.allow_contract_destination or gas_limit > 21_000):
+            # Value-dependent contract execution must also work for the actual
+            # transfer, not only the provisional value used for sizing.
+            exact = {"from": self.from_addr, "to": self.to_addr, "value": value,
+                     "gas": gas_limit, **fee}
+            results = self.rpc.collect(
+                "final transfer gas estimate",
+                lambda w3: int(w3.eth.estimate_gas(exact, "pending" if include_pending else "latest")),
+            )
+            if max(result for _, result in results) > gas_limit:
+                raise ConfigError("Final transfer requires more than the chosen gas limit")
+        return tx
 
     def _build_replacement_tx(self, state: dict[str, Any]) -> dict[str, Any]:
         # A replacement must preserve the original payment. Only fee fields change.
@@ -1152,10 +1317,11 @@ class Sweeper:
         }
         required = int(state["value"]) + int(state["gas"]) * self._fee_ceiling(fee)
         balance = self._current_balance()
-        if required > balance:
+        if required + self.cfg.reserve_wei > balance:
             raise NoSweepableBalance(
                 "Cannot afford replacement while preserving its original value: "
-                f"required={wei_to_coin(required)}, balance={wei_to_coin(balance)}. "
+                f"required={wei_to_coin(required)}, reserve={wei_to_coin(self.cfg.reserve_wei)}, "
+                f"balance={wei_to_coin(balance)}. "
                 "Do not create a conflicting transaction; add funds or wait for fee conditions."
             )
         return tx
@@ -1197,6 +1363,22 @@ class Sweeper:
             "history": [],
         }
 
+    @staticmethod
+    def _state_int(value: Any, name: str, minimum: int = 0) -> int:
+        # JSON booleans and floats must never silently become signed integers.
+        if type(value) is int:
+            parsed = value
+        elif isinstance(value, str) and value.isascii() and value.isdecimal():
+            try:
+                parsed = int(value)
+            except ValueError as exc:
+                raise StateError(f"Invalid integer in state: {name}") from exc
+        else:
+            raise StateError(f"Invalid integer in state: {name}")
+        if parsed < minimum:
+            raise StateError(f"State {name} must be >= {minimum}")
+        return parsed
+
     def _validate_state(self, state: dict[str, Any]) -> None:
         required = {
             "schema",
@@ -1214,7 +1396,7 @@ class Sweeper:
         missing = required - state.keys()
         if missing:
             raise StateError(f"State file is missing fields: {sorted(missing)}")
-        if state["schema"] not in SUPPORTED_STATE_SCHEMAS or state["status"] != "pending":
+        if not isinstance(state["schema"], str) or state["schema"] not in SUPPORTED_STATE_SCHEMAS or state["status"] != "pending":
             raise StateError("State file schema/status is unsupported")
         if state["schema"] != STATE_SCHEMA:
             log.warning(
@@ -1226,20 +1408,21 @@ class Sweeper:
             raise StateError("State FROM address does not match configuration")
         if str(state["to"]).lower() != self.to_addr.lower():
             raise StateError("State TO address does not match configuration")
-        if int(state["chain_id"]) != self.chain_id:
+        if self._state_int(state["chain_id"], "chain_id", 1) != self.chain_id:
             raise StateError("State chain_id does not match configuration")
         if not isinstance(state["history"], list) or not isinstance(state["current"], dict):
             raise StateError("State history/current has an invalid type")
-        replacement_count = int(state["replacement_count"])
-        if replacement_count < 0 or replacement_count != len(state["history"]):
+        replacement_count = self._state_int(state["replacement_count"], "replacement_count")
+        if replacement_count != len(state["history"]):
             raise StateError(
                 "State replacement_count does not match replacement history length"
             )
         for key in ("tx_hash", "raw_transaction", "fee"):
             if key not in state["current"]:
                 raise StateError(f"Current state entry is missing {key}")
-        if int(state["nonce"]) < 0 or int(state["gas"]) < 21_000 or int(state["value"]) < 0:
-            raise StateError("State contains invalid numeric transaction fields")
+        self._state_int(state["nonce"], "nonce")
+        self._state_int(state["gas"], "gas", 21_000)
+        self._state_int(state["value"], "value")
 
         entries = [*state["history"], state["current"]]
         for entry in entries:
@@ -1254,12 +1437,15 @@ class Sweeper:
             if fee_keys not in ({"gasPrice"}, {"maxFeePerGas", "maxPriorityFeePerGas"}):
                 raise StateError(f"State transaction contains unsupported fee fields: {sorted(fee_keys)}")
             for fee_key, fee_value in entry["fee"].items():
-                try:
-                    parsed_fee = int(fee_value)
-                except (TypeError, ValueError) as exc:
-                    raise StateError(f"State fee {fee_key} is not an integer") from exc
-                if parsed_fee < 0:
-                    raise StateError(f"State fee {fee_key} cannot be negative")
+                self._state_int(fee_value, fee_key)
+            if "broadcast_attempts" in entry:
+                self._state_int(entry["broadcast_attempts"], "broadcast_attempts")
+            try:
+                stamp = float(entry.get("last_broadcast_at", 0) or 0)
+            except (TypeError, ValueError, OverflowError) as exc:
+                raise StateError("Invalid broadcast timestamp in state") from exc
+            if not math.isfinite(stamp) or stamp < 0:
+                raise StateError("Invalid broadcast timestamp in state")
             stored_hash = normalize_tx_hash(entry["tx_hash"])
             raw = decode_raw_transaction(str(entry["raw_transaction"]))
             calculated_hash = Web3.to_hex(Web3.keccak(raw)).lower()
@@ -1355,206 +1541,208 @@ class Sweeper:
 
     def _broadcast_current(self, state: dict[str, Any]) -> BroadcastResult:
         current = state["current"]
-        result = self.rpc.broadcast_raw(
-            decode_raw_transaction(current["raw_transaction"]),
-            current["tx_hash"],
-        )
+        fee = current["fee"]
+        if self._fee_ceiling(fee) > gwei_to_wei(self.cfg.max_fee_gwei):
+            raise ConfigError("Saved transaction exceeds current MAX_FEE_GWEI; state preserved")
+        if int(fee.get("maxPriorityFeePerGas", 0)) > gwei_to_wei(self.cfg.max_priority_fee_gwei):
+            raise ConfigError("Saved transaction exceeds current MAX_PRIORITY_FEE_GWEI; state preserved")
+        if SHUTDOWN:
+            raise SweeperError("Shutdown requested")
+        # Persist an attempt before making a network call; an RPC timeout is
+        # ambiguous and does not prove that the transaction was rejected.
         current["last_broadcast_at"] = time.time()
         current["broadcast_attempts"] = int(current.get("broadcast_attempts", 0)) + 1
         self.state.save(state)
-        return result
+        return self.rpc.broadcast_raw(
+            decode_raw_transaction(current["raw_transaction"]),
+            current["tx_hash"],
+        )
 
-    def _reconcile_nonce_consumed(self, state: dict[str, Any]) -> Optional[bool]:
-        info = self._receipt_info(state)
-        if info is not None:
+    def _reconcile_nonce_consumed(self, state: dict[str, Any]) -> Reconciliation:
+        def classify(info: tuple[str, Any, int]) -> Reconciliation:
             tx_hash, receipt, confirmations = info
             if confirmations >= self.cfg.min_confirmations:
-                return self._handle_receipt(tx_hash, receipt, state)
+                self._handle_receipt(tx_hash, receipt, state)
+                return Reconciliation.CONFIRMED
             log.info(
-                "Known transaction is mined but not final enough yet: tx=%s "
-                "confirmations=%s/%s; preserving state and never replacing it",
-                tx_hash,
-                confirmations,
-                self.cfg.min_confirmations,
+                "Known transaction mined: tx=%s confirmations=%s/%s; awaiting finality",
+                tx_hash, confirmations, self.cfg.min_confirmations,
             )
-            return None
+            return Reconciliation.MINED
 
+        info = self._receipt_info(state)
+        if info is not None:
+            return classify(info)
         latest, pending = self.rpc.nonce_counts(self.from_addr)
         nonce = int(state["nonce"])
         if latest > nonce:
-            # Retry receipts once after observing the confirmed nonce. Different
-            # RPCs can expose nonce advancement slightly before another endpoint
-            # exposes the receipt.
+            # Nonce advancement may become visible before receipt indexing.
             interruptible_sleep(min(1.0, float(self.cfg.receipt_poll_sec)))
             info = self._receipt_info(state)
             if info is not None:
-                tx_hash, receipt, confirmations = info
-                if confirmations >= self.cfg.min_confirmations:
-                    return self._handle_receipt(tx_hash, receipt, state)
-                log.info(
-                    "Receipt appeared during nonce reconciliation: tx=%s confirmations=%s/%s",
-                    tx_hash,
-                    confirmations,
-                    self.cfg.min_confirmations,
-                )
-                return None
+                return classify(info)
             raise StateError(
                 f"Nonce {nonce} is confirmed as consumed, but no receipt for any known hash was "
                 "found. A conflicting transaction may have replaced this sweeper transaction. "
                 f"Known hashes: {self._all_hashes(state)}"
             )
         if pending > nonce:
-            log.warning(
-                "Nonce %s is pending according to at least one RPC; keeping state and monitoring",
-                nonce,
-            )
-        return None
+            log.info("Nonce %s is pending according to at least one RPC", nonce)
+        return Reconciliation.PENDING
 
-
-    def _replace(self, state: dict[str, Any]) -> Optional[dict[str, Any]]:
+    def _replace(self, state: dict[str, Any]) -> Reconciliation:
         if SHUTDOWN:
-            return state
-        # Reconciliation can finish and CLEAR the state: never keep using it.
-        if self._reconcile_nonce_consumed(state):
-            return None
-        info = self._receipt_info(state)
-        if info is not None:
-            tx_hash, receipt, confirmations = info
-            if confirmations >= self.cfg.min_confirmations:
-                self._handle_receipt(tx_hash, receipt, state)
-                return None
-            log.info(
-                "Known transaction %s became mined while preparing a replacement "
-                "(%s/%s confirmations); preserving state and awaiting finality",
-                tx_hash,
-                confirmations,
-                self.cfg.min_confirmations,
-            )
-            return state
-        if SHUTDOWN:
-            return state
-
+            return Reconciliation.PENDING
+        reconciled = self._reconcile_nonce_consumed(state)
+        if reconciled is not Reconciliation.PENDING:
+            return reconciled
         count = int(state["replacement_count"])
         if count >= self.cfg.max_replacements:
             raise TimeoutError(
                 f"Transaction remains pending and MAX_REPLACEMENTS={self.cfg.max_replacements} "
                 f"was reached. State preserved at {self.cfg.state_file}."
             )
-
-        replacement_tx = self._build_replacement_tx(state)
+        try:
+            replacement_tx = self._build_replacement_tx(state)
+        except (NoSweepableBalance, ConfigError):
+            # The original may have mined while the replacement was being priced.
+            reconciled = self._reconcile_nonce_consumed(state)
+            if reconciled is not Reconciliation.PENDING:
+                return reconciled
+            raise
         if SHUTDOWN:
-            return state
+            return Reconciliation.PENDING
+        # Fee and balance queries can be slow. Recheck before persisting a bump.
+        reconciled = self._reconcile_nonce_consumed(state)
+        if reconciled is not Reconciliation.PENDING or SHUTDOWN:
+            return reconciled
         old_current = state["current"]
         new_current = self._sign(replacement_tx)
+        if new_current["tx_hash"] == old_current["tx_hash"]:
+            raise StateError("Replacement did not change the transaction hash; state preserved")
         history_entry = dict(old_current)
         history_entry["replaced_at"] = time.time()
         state["history"].append(history_entry)
         state["current"] = new_current
         state["replacement_count"] = count + 1
         self.state.save(state)  # persist signed tx before any broadcast
-
         log.warning(
             "Prepared replacement: old=%s new=%s nonce=%s count=%s",
-            old_current["tx_hash"],
-            new_current["tx_hash"],
-            state["nonce"],
+            old_current["tx_hash"], new_current["tx_hash"], state["nonce"],
             state["replacement_count"],
         )
         self._print_summary(state, "Replacement:")
-        if SHUTDOWN:
-            return state  # Signed replacement is recoverable on restart.
-        result = self._broadcast_current(state)
-        if result.replacement_underpriced and not result.accepted:
-            log.warning("Replacement was underpriced on all responding RPCs; another bump will follow")
-        if result.nonce_too_low and not result.accepted:
-            if self._reconcile_nonce_consumed(state):
-                return None
-        return state
+        # The monitor performs the broadcast after another receipt/nonce check.
+        return Reconciliation.PENDING
 
     def _monitor(self, state: dict[str, Any]) -> bool:
         self._validate_state(state)
-        self._print_summary(state, "Recovered pending state:")
-
+        self._print_summary(state, "Monitoring pending state:")
         if self.cfg.dry_run:
             log.warning("DRY_RUN=true: existing live state will not be broadcast or changed")
             return False
 
         replacement_deadline = time.monotonic() + self.cfg.receipt_timeout_sec
         needs_nonce_check = True
+        # Convert the persisted wall-clock timestamp to a local monotonic timer.
+        # A future timestamp (clock correction) must not prevent rebroadcasts.
+        stamp = float(state["current"].get("last_broadcast_at", 0) or 0)
+        age = time.time() - stamp
+        next_broadcast = time.monotonic() + (
+            max(0.0, self.cfg.rebroadcast_every_sec - age) if 0 <= age < self.cfg.rebroadcast_every_sec else 0.0
+        )
+        outage_since: Optional[float] = None
+        broadcast_outage_since: Optional[float] = None
         while not SHUTDOWN:
-            info = self._receipt_info(state)
-            if info is not None:
-                tx_hash, receipt, confirmations = info
-                if confirmations >= self.cfg.min_confirmations:
-                    return self._handle_receipt(tx_hash, receipt, state)
-
-                # Do not rebroadcast or replace a known mined transaction.
-                # If it disappears in a reorg, restart the replacement timeout
-                # and reconcile the confirmed nonce before any broadcast.
-                replacement_deadline = time.monotonic() + self.cfg.receipt_timeout_sec
+            try:
+                if needs_nonce_check:
+                    reconciled = self._reconcile_nonce_consumed(state)
+                else:
+                    info = self._receipt_info(state)
+                    if info is None:
+                        reconciled = Reconciliation.PENDING
+                    else:
+                        tx_hash, receipt, confirmations = info
+                        if confirmations >= self.cfg.min_confirmations:
+                            return self._handle_receipt(tx_hash, receipt, state)
+                        log.info("Mined tx awaiting confirmations: tx=%s confirmations=%s/%s",
+                                 tx_hash, confirmations, self.cfg.min_confirmations)
+                        reconciled = Reconciliation.MINED
+                if reconciled is Reconciliation.CONFIRMED:
+                    return True
+                if reconciled is Reconciliation.MINED:
+                    # No broadcast or replacement on this iteration, including
+                    # receipts first discovered inside nonce reconciliation.
+                    replacement_deadline = time.monotonic() + self.cfg.receipt_timeout_sec
+                    needs_nonce_check = True
+                    outage_since = None
+                    interruptible_sleep(self.cfg.receipt_poll_sec + random.uniform(0.0, 1.0))
+                    continue
+                needs_nonce_check = False
+                if SHUTDOWN:
+                    break
+                now = time.monotonic()
+                if now >= replacement_deadline and int(state["current"].get("broadcast_attempts", 0)) > 0:
+                    reconciled = self._replace(state)
+                    if reconciled is Reconciliation.CONFIRMED:
+                        return True
+                    replacement_deadline = time.monotonic() + self.cfg.receipt_timeout_sec
+                    needs_nonce_check = True
+                    outage_since = None
+                    if reconciled is Reconciliation.MINED:
+                        interruptible_sleep(self.cfg.receipt_poll_sec)
+                    else:
+                        next_broadcast = time.monotonic()
+                    continue
+                if now >= next_broadcast:
+                    log.info("Broadcasting current tx: %s", state["current"]["tx_hash"])
+                    first_attempt = int(state["current"].get("broadcast_attempts", 0)) == 0
+                    # Even a failed/ambiguous attempt observes the rebroadcast interval.
+                    try:
+                        result = self._broadcast_current(state)
+                        broadcast_outage_since = None
+                    except RPCUnavailable as exc:
+                        failed_at = time.monotonic()
+                        if broadcast_outage_since is None:
+                            broadcast_outage_since = failed_at
+                        if failed_at - broadcast_outage_since >= self.cfg.receipt_timeout_sec:
+                            raise SweeperError(
+                                f"Broadcast outage persisted; state preserved at {self.cfg.state_file}"
+                            ) from exc
+                        raise
+                    finally:
+                        next_broadcast = time.monotonic() + self.cfg.rebroadcast_every_sec
+                        if first_attempt:
+                            replacement_deadline = time.monotonic() + self.cfg.receipt_timeout_sec
+                    if result.nonce_too_low:
+                        needs_nonce_check = True
+                        continue
+                    if result.replacement_underpriced and not result.accepted:
+                        log.warning("Current transaction was rejected as underpriced; monitoring before another bump")
+                outage_since = None
+            except RPCUnavailable as exc:
+                # Missing RPC data is not proof of a pending transaction. Retry
+                # read/monitor operations, but stop after a bounded outage.
+                now = time.monotonic()
+                if outage_since is None:
+                    outage_since = now
+                if now - outage_since >= self.cfg.receipt_timeout_sec:
+                    raise RPCUnavailable(f"RPC outage persisted; state preserved at {self.cfg.state_file}") from exc
+                log.warning("RPC unavailable; retaining state and retrying: %s", exc)
                 needs_nonce_check = True
-                log.info(
-                    "Mined tx awaiting confirmations: tx=%s confirmations=%s/%s",
-                    tx_hash,
-                    confirmations,
-                    self.cfg.min_confirmations,
-                )
+                # Do not let an outage trigger an immediate fee bump on recovery.
+                replacement_deadline = now + self.cfg.receipt_timeout_sec
                 interruptible_sleep(self.cfg.receipt_poll_sec + random.uniform(0.0, 1.0))
                 continue
-
-            # Checking nonces on every receipt poll would multiply expensive
-            # RPC calls and rate-limit usage. Recheck on startup, on a nonce-low
-            # response and again when _replace prepares a replacement.
-            if needs_nonce_check:
-                if self._reconcile_nonce_consumed(state):
-                    return True
-                needs_nonce_check = False
-            if SHUTDOWN:
-                break
-
-            current = state["current"]
-            since_broadcast = max(
-                0.0, time.time() - float(current.get("last_broadcast_at", 0) or 0)
-            )
-            if since_broadcast >= self.cfg.rebroadcast_every_sec:
-                # A receipt can appear between the first check and this call.
-                # The nonce check above handles confirmed conflicting txs;
-                # the next loop checks receipt finality again.
-                log.info("Rebroadcasting current tx: %s", current["tx_hash"])
-                result = self._broadcast_current(state)
-                if result.nonce_too_low and not result.accepted:
-                    if self._reconcile_nonce_consumed(state):
-                        return True
-
-            if SHUTDOWN:
-                break
             now = time.monotonic()
-            if now >= replacement_deadline:
-                # _replace independently rechecks receipts/nonces before signing.
-                replacement = self._replace(state)
-                if replacement is None:  # Confirmed during replacement preparation.
-                    return True
-                state = replacement
-                replacement_deadline = time.monotonic() + self.cfg.receipt_timeout_sec
-                needs_nonce_check = True
-                continue
-
-            current = state["current"]
-            since_broadcast = max(
-                0.0, time.time() - float(current.get("last_broadcast_at", 0) or 0)
-            )
-            until_rebroadcast = max(0.1, self.cfg.rebroadcast_every_sec - since_broadcast)
-            remaining = max(0.1, replacement_deadline - now)
-            interruptible_sleep(
-                min(
-                    self.cfg.receipt_poll_sec + random.uniform(0.0, 1.0),
-                    until_rebroadcast,
-                    remaining,
-                )
-            )
-
+            interruptible_sleep(min(
+                self.cfg.receipt_poll_sec + random.uniform(0.0, 1.0),
+                max(0.1, next_broadcast - now),
+                max(0.1, replacement_deadline - now),
+            ))
         log.warning("Stopped with recoverable state preserved at %s", self.cfg.state_file)
         return False
+
     def _prepare_new_state(self) -> dict[str, Any]:
         latest, pending = self.rpc.nonce_counts(self.from_addr)
         if pending > latest and not self.cfg.allow_unknown_pending:
@@ -1564,7 +1752,14 @@ class Sweeper:
                 "or set ALLOW_UNKNOWN_PENDING=true only when intentionally queuing after it."
             )
         nonce = pending
-        return self._new_state(self._build_new_tx(nonce))
+        self._validate_destination()
+        tx = self._build_new_tx(nonce, include_pending=pending > latest)
+        # Catch externally submitted transactions during fee/gas preparation.
+        # An external wallet can still race after this check; this is not a
+        # substitute for exclusive control of the signing account.
+        if self.rpc.nonce_counts(self.from_addr) != (latest, pending):
+            raise UnknownPendingTransaction("Wallet nonce changed during preparation; no transaction broadcast")
+        return self._new_state(tx)
 
     def run(self) -> None:
         log.warning("DRY_RUN=%s", self.cfg.dry_run)
@@ -1595,10 +1790,6 @@ class Sweeper:
             if SHUTDOWN:
                 log.warning("Shutdown requested; signed transaction persisted for recovery")
                 return
-            result = self._broadcast_current(state)
-            if result.nonce_too_low and not result.accepted:
-                if self._reconcile_nonce_consumed(state):
-                    continue
             if not self._monitor(state):
                 return
 
@@ -1612,7 +1803,7 @@ def main() -> int:
     cfg = Config.load()
     with ProcessLock(cfg.lock_file):
         Sweeper(cfg).run()
-    return 0
+    return 130 if SHUTDOWN else 0
 
 
 if __name__ == "__main__":
@@ -1621,6 +1812,9 @@ if __name__ == "__main__":
     except KeyboardInterrupt:
         shutdown_handler()
         raise SystemExit(130)
+    except SweeperError as exc:
+        log.error("Fatal error: %s", exc)
+        raise SystemExit(130 if SHUTDOWN else 1)
     except Exception as exc:
         log.exception("Fatal error: %s", exc)
-        raise SystemExit(1)
+        raise SystemExit(130 if SHUTDOWN else 1)
